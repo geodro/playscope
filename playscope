@@ -1,0 +1,78 @@
+#!/bin/sh
+# playscope — one Steam launch option for every game: gamescope with VRR, and HDR when the desktop has it.
+#
+#   playscope %command%           run the game inside fullscreen gamescope
+#   playscope --plain %command%   no gamescope, for games that misbehave inside it
+#   playscope --hdr %command%     force HDR on (for desktops where it can't be detected)
+#
+# Optional config: ${XDG_CONFIG_HOME:-~/.config}/playscope.conf (plain shell), e.g.
+#   GAME_RES=3840x2160     render size; centred with black bars when smaller than the screen
+#   SCREEN_RES=7680x2160   only needed where the screen size can't be detected (non-KDE)
+set -e
+
+# Steam injects its overlay via LD_PRELOAD into gamescope too, which breaks it.
+export LD_PRELOAD="" PROTON_USE_NTSYNC=1
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/playscope.conf"
+# shellcheck source=/dev/null
+[ -f "$config" ] && . "$config"
+
+gamescope=true
+hdr=auto
+while :; do
+    case "$1" in
+        --plain) gamescope=false; shift ;;
+        --hdr) hdr=true; shift ;;
+        # Old flag from before gamescope became the default; accepted so existing launch options keep working.
+        --gamescope) shift ;;
+        *) break ;;
+    esac
+done
+
+# Wrappers are optional: game-performance is CachyOS-only, gamemode isn't installed everywhere.
+wrap=""
+command -v gamemoderun >/dev/null 2>&1 && wrap="$wrap gamemoderun"
+command -v game-performance >/dev/null 2>&1 && wrap="$wrap game-performance"
+
+if [ "$gamescope" = false ]; then
+    exec $wrap "$@"
+fi
+
+kscreen() {
+    command -v kscreen-doctor >/dev/null 2>&1 || return 0
+    kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+}
+outputs=$(kscreen)
+
+# Nested gamescope can only output HDR when the compositor itself runs the screen in HDR, so follow the desktop.
+if [ "$hdr" = auto ]; then
+    hdr=false
+    printf '%s\n' "$outputs" | grep -q '^[[:space:]]*HDR: enabled' && hdr=true
+fi
+
+# Real pixels of the primary screen. Not the logical size: with fractional scaling that one is smaller
+# and the game would render blurry.
+if [ -z "$SCREEN_RES" ]; then
+    SCREEN_RES=$(printf '%s\n' "$outputs" | awk '
+        /^Output: /                  { primary = 0 }
+        /^[[:space:]]*priority 1$/   { primary = 1 }
+        primary && /Modes:/ {
+            for (i = 1; i <= NF; i++) if ($i ~ /\*/) { split($i, a, ":"); split(a[2], b, "@"); print b[1]; exit }
+        }')
+fi
+
+# Without --force-grab-cursor, mouse aim in nested gamescope is wildly over-sensitive.
+set -- --force-grab-cursor -- "$@"
+[ "$hdr" = true ] && set -- --hdr-enabled "$@"
+if [ -n "$SCREEN_RES" ]; then
+    game=${GAME_RES:-$SCREEN_RES}
+    # -S fit keeps a smaller game pixel-perfect and centred instead of stretching it.
+    set -- -W "${SCREEN_RES%x*}" -H "${SCREEN_RES#*x}" -w "${game%x*}" -h "${game#*x}" -S fit "$@"
+fi
+# Fullscreen, so a VRR "Automatic" compositor enables adaptive sync for the game only.
+set -- -f "$@"
+
+if [ "$hdr" = true ]; then
+    export PROTON_ENABLE_HDR=1 DXVK_HDR=1
+fi
+exec $wrap gamescope "$@"
